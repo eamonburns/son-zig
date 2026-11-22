@@ -9,6 +9,7 @@ const NodeFmt = son.NodeFmt;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    const gpa = init.gpa;
     const arena = init.arena.allocator();
 
     var stdout_buf: [1024]u8 = undefined;
@@ -18,9 +19,7 @@ pub fn main(init: std.process.Init) !void {
     var parser: Parser = try .init(arena, "return 1;");
     _ = try parser.parse();
 
-    try output.print("{f}\n", .{NodeFmt{
-        .node = &Parser.START.node,
-    }});
+    try output.print("{f}\n", .{NodeFmt.init(gpa, &Parser.START.node)});
     try output.flush();
 }
 
