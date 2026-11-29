@@ -17,6 +17,10 @@ pub fn init(arena: Allocator, source: [:0]const u8) Allocator.Error!Parser {
     };
 }
 
+pub fn src(p: *Parser) []const u8 {
+    return p.lexer.input;
+}
+
 pub fn parse(p: *Parser) ParseError!*Node.Return {
     const ret: *Node.Return = .fromNode(try p.parseStatement());
     if (!p.lexer.isEof()) {
@@ -37,19 +41,54 @@ fn parseReturn(p: *Parser) ParseError!*Node {
 }
 
 fn parseExpression(p: *Parser) ParseError!*Node {
+    return p.parseAddition();
+}
+
+fn parseAddition(p: *Parser) ParseError!*Node {
+    const lhs = try p.parseMultiplication();
+    if (p.match("+")) {
+        const add: *Node.Add = try .create(p.arena, lhs, try p.parseAddition());
+        return add.node.peephole(p.arena);
+    }
+    if (p.match("-")) {
+        const sub: *Node.Sub = try .create(p.arena, lhs, try p.parseAddition());
+        return sub.node.peephole(p.arena);
+    }
+    return lhs;
+}
+
+fn parseMultiplication(p: *Parser) ParseError!*Node {
+    const lhs = try p.parseUnary();
+    if (p.match("*")) {
+        const mul: *Node.Mul = try .create(p.arena, lhs, try p.parseMultiplication());
+        return mul.node.peephole(p.arena);
+    }
+    if (p.match("/")) {
+        const div: *Node.Div = try .create(p.arena, lhs, try p.parseMultiplication());
+        return div.node.peephole(p.arena);
+    }
+    return lhs;
+}
+
+fn parseUnary(p: *Parser) ParseError!*Node {
+    if (p.match("-")) {
+        const minus: *Node.Minus = try .create(p.arena, try p.parseUnary());
+        return minus.node.peephole(p.arena);
+    }
     return p.parsePrimary();
 }
 
 fn parsePrimary(p: *Parser) ParseError!*Node {
     p.lexer.skipWhitespace();
     if (p.lexer.isNumber()) return p.parseIntegerLiteral();
+    if (p.match("(")) return p.requireNode(try p.parseExpression(), ")");
     return p.errorSyntax("an integer literal");
 }
 
 fn parseIntegerLiteral(p: *Parser) ParseError!*Node {
     const value = try p.lexer.parseNumber();
     const con: *Node.Constant = try .create(p.arena, value);
-    return &con.node;
+    return con.node.peephole(p.arena);
 }
 
 fn match(p: *Parser, syntax: []const u8) bool {
@@ -137,19 +176,20 @@ pub const Lexer = struct {
         return std.ascii.isDigit(l.peek());
     }
 
-    pub fn parseNumber(l: *Lexer) error{Parse}!i64 {
+    pub fn parseNumber(l: *Lexer) error{Parse}!Type {
         const num_str = l.parseNumberString();
         if (num_str.len > 1 and num_str[0] == '0') {
             reportError("Syntax error: integer values cannot start with 0", .{});
             return error.Parse;
         }
-        return std.fmt.parseInt(i64, num_str, 10) catch |err| switch (err) {
+        const num = std.fmt.parseInt(i64, num_str, 10) catch |err| switch (err) {
             error.InvalidCharacter => unreachable, // Validated by parseNumberString
             error.Overflow => {
                 reportError("Integer too large: {s}", .{num_str});
                 return error.Parse;
             },
         };
+        return .integerConstant(num);
     }
 
     pub fn parseNumberString(l: *Lexer) []const u8 {
@@ -188,6 +228,7 @@ pub const Lexer = struct {
 };
 
 const Node = @import("Node.zig");
+const Type = @import("type.zig").Type;
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

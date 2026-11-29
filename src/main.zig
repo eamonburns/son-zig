@@ -5,7 +5,7 @@ const son = @import("son");
 const Parser = son.Parser;
 const Node = son.Node;
 const NodeFmt = son.NodeFmt;
-// const NodeFmt = @import("format.zig").NodeFmt;
+const Type = son.Type;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -16,14 +16,14 @@ pub fn main(init: std.process.Init) !void {
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const output = &stdout_writer.interface;
 
-    var parser: Parser = try .init(arena, "return 1;");
+    var parser: Parser = try .init(arena, "return 1+2*3+-5;");
     _ = try parser.parse();
 
     try output.print("{f}\n", .{NodeFmt.init(gpa, &Parser.START.node)});
     try output.flush();
 }
 
-test "Chapter01 / Simple program" {
+test "Chapter01/SimpleProgram" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
@@ -38,13 +38,16 @@ test "Chapter01 / Simple program" {
         .constant => {
             const con: *Node.Constant = .fromNode(expr);
             try expectEqualNodes(&start.node, con.node.input(0).?);
-            try std.testing.expectEqual(1, con.value);
+            try std.testing.expectEqual(
+                Type.integerConstant(1),
+                con.node.type,
+            );
         },
         else => return error.TestFailed,
     }
 }
 
-test "Chapter01 / Zero" {
+test "Chapter01/Zero" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
@@ -55,59 +58,71 @@ test "Chapter01 / Zero" {
     for (start.node.outputs.items) |opt_use| if (opt_use) |use| {
         if (use.tag == .constant) {
             const con: *Node.Constant = .fromNode(use);
-            try std.testing.expectEqual(0, con.value);
+            try std.testing.expectEqual(
+                Type.integerConstant(0),
+                con.node.type,
+            );
         }
     };
 }
 
-test "Chapter01 / Bad1" {
+test "Chapter01/Bad1" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "ret");
     try std.testing.expectError(error.Parse, parser.parse());
 }
 
-test "Chapter01 / Bad2" {
+test "Chapter01/Bad2" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return 0123;");
     try std.testing.expectError(error.Parse, parser.parse());
 }
 
-test "Chapter01 / Bad3" {
+test "Chapter01/NotBad3" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return --12;");
-    try std.testing.expectError(error.Parse, parser.parse());
+    _ = try parser.parse();
+    // TODO: validate return value
 }
 
-test "Chapter01 / Bad4" {
+test "Chapter01/Bad4" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return 100");
     try std.testing.expectError(error.Parse, parser.parse());
 }
 
-test "Chapter01 / Bad5" {
+test "Chapter01/NotBad5" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return -100;");
-    try std.testing.expectError(error.Parse, parser.parse());
+    _ = try parser.parse();
+    // TODO: validate return value
 }
 
-test "Chapter01 / Bad6" {
+test "Chapter01/Bad6" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return100");
     try std.testing.expectError(error.Parse, parser.parse());
 }
 
-test "Chapter01 / Bad7" {
+test "Chapter01/Bad7" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return 1;}");
     try std.testing.expectError(error.Parse, parser.parse());
 }
+
+// test "Chapter02/AddPeephole" {
+//     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+//     defer arena.deinit();
+//     var parser: Parser = try .init(arena.allocator(), "return 1+2;");
+//     const ret = try parser.parse();
+// }
 
 fn expectEqualNodes(expected: *const Node, actual: *const Node) !void {
     try std.testing.expectEqual(expected.tag, actual.tag);
