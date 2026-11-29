@@ -40,59 +40,34 @@ test "Zero" {
     };
 }
 
-test "Bad 1" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "ret");
-    try std.testing.expectError(error.Parse, parser.parse());
+test "Bad" {
+    // Bad 1
+    try testSyntaxError("ret");
+    // Bad 2
+    try testSyntaxError("return 0123;");
+    // Bad 4
+    try testSyntaxError("return 100");
+    // Bad 6
+    try testSyntaxError("return100");
+    // Bad 7
+    try testSyntaxError("return 1;}");
 }
 
-test "Bad 2" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return 0123;");
-    try std.testing.expectError(error.Parse, parser.parse());
-}
-
-test "Not Bad 3" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return --12;");
-    try std.testing.expectFmt("return 12;", "{f}", .{try parser.parse()});
-}
-
-test "Bad 4" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return 100");
-    try std.testing.expectError(error.Parse, parser.parse());
-}
-
-test "Not Bad 5" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return -100;");
-    try std.testing.expectFmt("return -100;", "{f}", .{try parser.parse()});
-}
-
-test "Bad 6" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return100");
-    try std.testing.expectError(error.Parse, parser.parse());
-}
-
-test "Bad 7" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var parser: Parser = try .init(arena.allocator(), "return 1;}");
-    try std.testing.expectError(error.Parse, parser.parse());
+test "Not Bad" {
+    // Not Bad 3
+    try testParse("return --12;", "return 12;", .{ .peephole = true });
+    // Not Bad 5
+    try testParse("return -100;", "return -100;", .{ .peephole = true });
 }
 
 const son = @import("../root.zig");
 const Parser = son.Parser;
 const Node = son.Node;
-const expectEqualNodes = @import("tests.zig").expectEqualNodes;
 const Type = son.Type;
+
+const tests = @import("tests.zig");
+const expectEqualNodes = tests.expectEqualNodes;
+const testParse = tests.testParse;
+const testSyntaxError = tests.testSyntaxError;
 
 const std = @import("std");
