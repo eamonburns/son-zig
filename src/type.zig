@@ -21,10 +21,16 @@ pub const Type = union(Tag) {
         pub fn isConstant(_: Integer) bool {
             return true;
         }
+
+        pub fn format(
+            int: Integer,
+            writer: *Io.Writer,
+        ) Io.Writer.Error!void {
+            try writer.printInt(int.con, 10, .lower, .{});
+        }
     };
 
     pub fn integerConstant(con: i64) Type {
-        // std.debug.print("Type.integerConstant({d})\n", .{con});
         return .{ .int = .{ .con = con } };
     }
 
@@ -32,8 +38,27 @@ pub const Type = union(Tag) {
         return @backingInt(t) < @backingInt(Tag.simple);
     }
     pub fn isConstant(t: Type) bool {
-        return t == .top;
+        return switch (t) {
+            .top => true,
+            .bot => false,
+            .simple => unreachable,
+            inline else => |tt| tt.isConstant(),
+        };
+    }
+
+    pub fn format(
+        t: Type,
+        writer: *Io.Writer,
+    ) Io.Writer.Error!void {
+        switch (t) {
+            .bot, .top => try writer.writeAll(@tagName(t)),
+            .simple => unreachable, // NOTE: ...
+            inline else => |tt| {
+                try writer.print("{f}", .{tt});
+            },
+        }
     }
 };
 
 const std = @import("std");
+const Io = std.Io;

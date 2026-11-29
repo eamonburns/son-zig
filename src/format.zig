@@ -25,13 +25,13 @@ pub const NodeFmt = struct {
     }
 
     pub fn formatNode(fmt: NodeFmt, node: *Node, seen_nodes: *std.ArrayList(Node.Id), writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("\n  {d} {f};", .{
-            node.id, NodeStyle.init(node),
+        try writer.print("\n  {f} {f};", .{
+            node.fmtUniqueName(), NodeStyle.init(node),
         });
         for (0..node.outputCount()) |i| {
             const out = node.output(i) orelse continue;
-            try writer.print("\n  {d} -> {d} {f};", .{
-                out.id, node.id,
+            try writer.print("\n  {f} -> {f} {f};", .{
+                out.fmtUniqueName(), node.fmtUniqueName(),
                 if (node.tag == .start and out.tag == .constant)
                     EdgeStyle.constant_to_start
                 else if (node.tag.isControl())

@@ -17,8 +17,11 @@ pub fn main(init: std.process.Init) !void {
     const output = &stdout_writer.interface;
 
     var parser: Parser = try .init(arena, "return 1+2*3+-5;");
-    _ = try parser.parse();
+    Node.disable_peephole = true;
+    defer Node.disable_peephole = false;
+    const ret = try parser.parse();
 
+    std.debug.print("{f}\n\n", .{&ret.node});
     try output.print("{f}\n", .{NodeFmt.init(gpa, &Parser.START.node)});
     try output.flush();
 }
@@ -27,7 +30,6 @@ test "Chapter01/SimpleProgram" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
-    // TODO: Should I do something about this double arena?
     var parser: Parser = try .init(arena.allocator(), "return 1;");
     const ret: *Node.Return = try parser.parse();
     const start = Parser.START;
@@ -84,8 +86,7 @@ test "Chapter01/NotBad3" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return --12;");
-    _ = try parser.parse();
-    // TODO: validate return value
+    try std.testing.expectFmt("return 12;", "{f}", .{try parser.parse()});
 }
 
 test "Chapter01/Bad4" {
@@ -99,8 +100,7 @@ test "Chapter01/NotBad5" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var parser: Parser = try .init(arena.allocator(), "return -100;");
-    _ = try parser.parse();
-    // TODO: validate return value
+    try std.testing.expectFmt("return -100;", "{f}", .{try parser.parse()});
 }
 
 test "Chapter01/Bad6" {

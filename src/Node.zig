@@ -5,6 +5,10 @@ inputs: std.ArrayList(?*Node),
 outputs: std.ArrayList(?*Node),
 type: ?Type = null,
 
+_addr: if (address_check) usize else void = if (address_check) 0 else {},
+
+const address_check = true;
+
 pub const Id = enum(u32) {
     _,
 
@@ -62,6 +66,7 @@ pub fn init(n: *Node, gpa: Allocator, tag: Tag, inputs: []const ?*Node) Allocato
         .outputs = .empty,
         .type = null,
     };
+    if (address_check) n._addr = @intFromPtr(n);
 
     for (inputs) |opt_input| {
         n.inputs.appendAssumeCapacity(opt_input);
@@ -71,13 +76,24 @@ pub fn init(n: *Node, gpa: Allocator, tag: Tag, inputs: []const ?*Node) Allocato
     }
 }
 
-pub var disable_peephole = true;
+pub var disable_peephole = false;
 
 pub fn peephole(n: *Node, gpa: Allocator) Allocator.Error!*Node {
-    _ = gpa;
-    n.type = n.compute();
+    n.checkAddress();
+    const @"type" = n.compute();
+    n.type = @"type";
     if (disable_peephole) return n;
-    @panic("TODO: peephole optimization");
+
+    if (n.tag != .constant and @"type".isConstant()) {
+        // Delete this node, and just make a constant
+        try n.kill(gpa);
+        const new_constant: *Constant = try .create(gpa, @"type");
+        return new_constant.node.peephole(gpa);
+    }
+
+    if (n.idealize()) |new_n| return new_n;
+
+    return n;
 }
 
 pub fn reset() void {
@@ -85,99 +101,138 @@ pub fn reset() void {
 }
 
 pub fn compute(n: *Node) Type {
+    n.checkAddress();
     switch (n.tag) {
         inline else => |t| {
             const n_special: *t.Type() = .fromNode(n);
-            return n_special.compute();
+            const result = n_special.compute();
+            return result;
         },
     }
 }
 
-pub fn idealize(n: *Node) Type {
+pub fn idealize(n: *Node) ?*Node {
+    n.checkAddress();
     switch (n.tag) {
         inline else => |t| {
+            // TODO: Maybe have a default `null` if T doesn't implement `idealize`?
             const n_special: *t.Type() = .fromNode(n);
             return n_special.idealize();
         },
     }
 }
 
-pub fn input(n: *Node, i: usize) ?*Node {
+pub fn input(n: *const Node, i: usize) ?*Node {
+    n.checkAddress();
     return n.inputs.items[i];
 }
-pub fn inputCount(n: *Node) usize {
+pub fn inputCount(n: *const Node) usize {
+    n.checkAddress();
     return n.inputs.items.len;
 }
 
-pub fn output(n: *Node, i: usize) ?*Node {
+pub fn output(n: *const Node, i: usize) ?*Node {
+    n.checkAddress();
     return n.outputs.items[i];
 }
-pub fn outputCount(n: *Node) usize {
+pub fn outputCount(n: *const Node) usize {
+    n.checkAddress();
     return n.outputs.items.len;
 }
 
-pub fn isUnused(n: *Node) bool {
+pub fn isUnused(n: *const Node) bool {
+    n.checkAddress();
     return n.outputCount() == 0;
 }
 
-pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) *Node {
+pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.Error!?*Node {
+    n.checkAddress();
     const old_def = n.input(idx);
     if (old_def == new_def) return n;
 
     if (new_def) |nd| {
-        _ = try nd.addUse(n);
+        _ = try nd.addUse(gpa, n);
     }
     if (old_def) |od| if (od.delUse(n)) {
-        od.kill(gpa);
+        try od.kill(gpa);
     };
     n.inputs.items[idx] = new_def;
     return new_def;
 }
 
 pub fn addUse(n: *Node, gpa: Allocator, node: ?*Node) Allocator.Error!*Node {
+    n.checkAddress();
     try n.outputs.append(gpa, node);
     return n;
 }
 
 pub fn delUse(n: *Node, use: ?*Node) bool {
+    n.checkAddress();
     if (std.mem.findScalar(?*Node, n.outputs.items, use)) |idx| {
         _ = n.outputs.swapRemove(idx);
     }
     return n.outputs.items.len == 0;
 }
 
-pub fn kill(n: *Node, gpa: Allocator) void {
+pub fn kill(n: *Node, gpa: Allocator) Allocator.Error!void {
+    n.checkAddress();
     assert(n.isUnused());
     for (0..n.inputCount()) |i| {
-        _ = n.setDef(gpa, i, null);
+        _ = try n.setDef(gpa, i, null);
     }
     n.inputs.clearAndFree(gpa);
     n.type = null;
     assert(n.isDead());
 }
 
-pub fn isDead(n: *Node) bool {
+pub fn isDead(n: *const Node) bool {
+    n.checkAddress();
     return n.isUnused() and n.inputCount() == 0 and n.type == null;
 }
 
 // ===== Formatting ===== //
 
-// TODO: formatting
-
 pub fn format(
-    n: *Node,
+    n: *const Node,
     writer: *Io.Writer,
 ) Io.Writer.Error!void {
+    n.checkAddress();
     try n.print0(writer);
 }
 
 fn print0(
-    n: *Node,
+    n: *const Node,
     writer: *Io.Writer,
 ) Io.Writer.Error!void {
+    n.checkAddress();
     if (n.isDead()) {
-        try writer.print("{f}:DEAD", .{});
+        try writer.print("{f}:DEAD", .{n.fmtUniqueName()});
     }
+
+    switch (n.tag) {
+        inline else => |t| {
+            const T = t.Type();
+            if (!@hasDecl(T, "print1")) {
+                try writer.print("<TODO: {s}.print1>", .{@typeName(T)});
+                return;
+            }
+            // NOTE: Casted to non-const back to const
+            const n_special: *const T = .fromNode(@constCast(n));
+            return n_special.print1(writer);
+        },
+    }
+}
+
+pub fn fmtUniqueName(n: *const Node) std.fmt.Alt(*const Node, fmtUniqueNameImpl) {
+    n.checkAddress();
+    return .{ .data = n };
+}
+
+fn fmtUniqueNameImpl(n: *const Node, writer: *Io.Writer) Io.Writer.Error!void {
+    n.checkAddress();
+    try writer.print("{t}{d}", .{
+        n.tag, n.id,
+    });
 }
 
 // ===== Nodes ===== //
@@ -199,6 +254,10 @@ pub const Start = struct {
 
     pub fn compute(_: *Start) Type {
         return .bot;
+    }
+
+    pub fn idealize(_: *Start) ?*Node {
+        return null;
     }
 };
 
@@ -227,6 +286,21 @@ pub const Return = struct {
     pub fn compute(_: *Return) Type {
         return .bot;
     }
+
+    pub fn idealize(_: *Return) ?*Node {
+        return null;
+    }
+
+    pub fn format(
+        r: *const Return,
+        writer: *Io.Writer,
+    ) Io.Writer.Error!void {
+        try r.node.print0(writer);
+    }
+
+    pub fn print1(r: *const Return, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("return {f};", .{r.expr.?});
+    }
 };
 
 pub const Constant = struct {
@@ -250,6 +324,21 @@ pub const Constant = struct {
 
     pub fn compute(c: *Constant) Type {
         return c.con;
+    }
+
+    pub fn idealize(_: *Constant) ?*Node {
+        return null;
+    }
+
+    pub fn format(
+        c: *const Constant,
+        writer: *Io.Writer,
+    ) Io.Writer.Error!void {
+        try c.node.print0(writer);
+    }
+
+    pub fn print1(c: *const Constant, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("{f}", .{c.con});
     }
 };
 
@@ -285,6 +374,21 @@ pub const Add = struct {
         } else {
             return .bot;
         }
+    }
+
+    pub fn idealize(_: *Add) ?*Node {
+        // TODO: add of 0, and many other peepholes added in Chaper04
+        return null;
+    }
+
+    pub fn format(a: *const Add, writer: *Io.Writer) Io.Writer.Error!void {
+        try a.node.print0(writer);
+    }
+
+    pub fn print1(a: *const Add, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("({f} + {f})", .{
+            a.node.input(0).?, a.node.input(1).?,
+        });
     }
 };
 
@@ -326,6 +430,20 @@ pub const Div = struct {
             return .bot;
         }
     }
+
+    pub fn idealize(_: *Div) ?*Node {
+        return null;
+    }
+
+    pub fn format(a: *const Div, writer: *Io.Writer) Io.Writer.Error!void {
+        try a.node.print0(writer);
+    }
+
+    pub fn print1(a: *const Div, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("({f} / {f})", .{
+            a.node.input(0).?, a.node.input(1).?,
+        });
+    }
 };
 
 pub const Minus = struct {
@@ -356,6 +474,14 @@ pub const Minus = struct {
         } else {
             return .{ .int = int0 };
         }
+    }
+
+    pub fn idealize(_: *Minus) ?*Node {
+        return null;
+    }
+
+    pub fn print1(m: *const Minus, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("(-{f})", .{m.node.input(0).?});
     }
 };
 
@@ -392,6 +518,16 @@ pub const Mul = struct {
             return .bot;
         }
     }
+
+    pub fn idealize(_: *Mul) ?*Node {
+        return null;
+    }
+
+    pub fn print1(m: *const Mul, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("({f} * {f})", .{
+            m.node.input(0).?, m.node.input(1).?,
+        });
+    }
 };
 
 pub const Sub = struct {
@@ -427,7 +563,22 @@ pub const Sub = struct {
             return .bot;
         }
     }
+
+    pub fn idealize(_: *Sub) ?*Node {
+        return null;
+    }
+
+    pub fn print1(m: *const Sub, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("({f} - {f})", .{
+            m.node.input(0).?, m.node.input(1).?,
+        });
+    }
 };
+
+fn checkAddress(n: *const Node) void {
+    if (!address_check) return;
+    assert(@intFromPtr(n) == n._addr);
+}
 
 const Parser = @import("Parser.zig");
 const Type = @import("type.zig").Type;
