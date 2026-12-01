@@ -37,10 +37,12 @@ pub const Tag = enum {
     mul,
     sub,
 
+    scope,
+
     pub fn isControl(tag: Tag) bool {
         return switch (tag) {
             .start, .@"return" => true,
-            .constant, .add, .div, .minus, .mul, .sub => false,
+            .constant, .add, .div, .minus, .mul, .sub, .scope => false,
         };
     }
 
@@ -54,6 +56,7 @@ pub const Tag = enum {
             .minus => Minus,
             .mul => Mul,
             .sub => Sub,
+            .scope => Scope,
         };
     }
 };
@@ -98,6 +101,28 @@ pub fn peephole(n: *Node, gpa: Allocator) Allocator.Error!*Node {
 
 pub fn reset() void {
     Id.reset();
+    disable_peephole = false;
+}
+
+const IdSet = std.AutoHashMapUnmanaged(Id, void);
+pub fn find(n: *Node, gpa: Allocator, nid: Id) Allocator.Error!?*Node {
+    var visited: IdSet = .empty;
+    defer visited.deinit(gpa);
+    return n.findInner(&visited, gpa, nid);
+}
+
+fn findInner(n: *Node, visited: *IdSet, gpa: Allocator, nid: Id) Allocator.Error!?*Node {
+    if (n.id == nid) return n;
+    if (visited.get(n.id)) |_| return null;
+    try visited.put(gpa, n.id, {});
+
+    for (n.inputs.items) |opt_def| if (opt_def) |def| {
+        if (try def.findInner(visited, gpa, nid)) |rez| return rez;
+    };
+    for (n.outputs.items) |opt_use| if (opt_use) |use| {
+        if (try use.findInner(visited, gpa, nid)) |rez| return rez;
+    };
+    return null;
 }
 
 pub fn compute(n: *Node) Type {
@@ -145,6 +170,15 @@ pub fn isUnused(n: *const Node) bool {
     return n.outputCount() == 0;
 }
 
+pub fn popN(n: *Node, gpa: Allocator, count: usize) Allocator.Error!void {
+    for (0..count) |_| {
+        const old_def = n.inputs.pop().?; // NOTE: Assert non-empty
+        if (old_def) |od| {
+            if (od.delUse(n)) try od.kill(gpa);
+        }
+    }
+}
+
 pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.Error!?*Node {
     n.checkAddress();
     const old_def = n.input(idx);
@@ -157,6 +191,15 @@ pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.E
         try od.kill(gpa);
     };
     n.inputs.items[idx] = new_def;
+    return new_def;
+}
+
+pub fn addDef(n: *Node, gpa: Allocator, new_def: ?*Node) Allocator.Error!?*Node {
+    n.checkAddress();
+    try n.inputs.append(gpa, new_def);
+    if (new_def) |nd| {
+        _ = try nd.addUse(gpa, n);
+    }
     return new_def;
 }
 
@@ -177,10 +220,11 @@ pub fn delUse(n: *Node, use: ?*Node) bool {
 pub fn kill(n: *Node, gpa: Allocator) Allocator.Error!void {
     n.checkAddress();
     assert(n.isUnused());
-    for (0..n.inputCount()) |i| {
-        _ = try n.setDef(gpa, i, null);
-    }
-    n.inputs.clearAndFree(gpa);
+    // for (0..n.inputCount()) |i| {
+    //     _ = try n.setDef(gpa, i, null);
+    // }
+    // n.inputs.clearAndFree(gpa);
+    try n.popN(gpa, n.inputCount());
     n.type = null;
     assert(n.isDead());
 }
@@ -240,9 +284,12 @@ fn fmtUniqueNameImpl(n: *const Node, writer: *Io.Writer) Io.Writer.Error!void {
 pub const Start = struct {
     node: Node,
 
-    // TODO: Arguments
+    // TODO(tutorial): Arguments
     pub fn create(arena: Allocator) Allocator.Error!*Start {
         var s = try arena.create(Start);
+        s.* = .{
+            .node = undefined,
+        };
         try s.node.init(arena, .start, &.{});
         return s;
     }
@@ -377,7 +424,7 @@ pub const Add = struct {
     }
 
     pub fn idealize(_: *Add) ?*Node {
-        // TODO: add of 0, and many other peepholes added in Chaper04
+        // TODO(tutorial): add of 0, and many other peepholes added in Chaper04
         return null;
     }
 
@@ -572,6 +619,109 @@ pub const Sub = struct {
         try writer.print("({f} - {f})", .{
             m.node.input(0).?, m.node.input(1).?,
         });
+    }
+};
+
+pub const Scope = struct {
+    node: Node,
+    // _scopes
+    frames: std.ArrayList(Frame),
+
+    pub const Frame = std.StringHashMapUnmanaged(usize);
+
+    pub fn create(arena: Allocator) Allocator.Error!*Scope {
+        var s = try arena.create(Scope);
+        s.* = .{
+            .node = undefined,
+            .frames = .empty,
+        };
+        try s.node.init(arena, .scope, &.{});
+        s.node.type = .bot;
+        return s;
+    }
+
+    pub fn fromNode(n: *Node) *Scope {
+        assert(n.tag == .scope);
+        return @fieldParentPtr("node", n);
+    }
+
+    pub fn reverseNames(scope: *Scope, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const names = try gpa.alloc([]const u8, scope.node.inputCount());
+        errdefer gpa.free(names);
+
+        for (scope.frames.items) |frame| {
+            var symbol_it = frame.iterator();
+            while (symbol_it.next()) |entry| {
+                names[entry.value_ptr.*] = entry.key_ptr.*;
+            }
+        }
+
+        return names;
+    }
+
+    pub fn compute(_: *Scope) Type {
+        return .bot;
+    }
+
+    pub fn idealize(_: *Scope) ?*Node {
+        return null;
+    }
+
+    pub fn push(scope: *Scope, gpa: Allocator) Allocator.Error!void {
+        try scope.frames.append(gpa, .empty);
+    }
+
+    pub fn pop(scope: *Scope, gpa: Allocator) Allocator.Error!void {
+        const last_frame = scope.frames.pop() orelse unreachable;
+        try scope.node.popN(gpa, last_frame.size);
+    }
+
+    pub const DefineError = error{NameDefined} || Allocator.Error;
+
+    pub fn define(scope: *Scope, gpa: Allocator, name: []const u8, n: *Node) DefineError!?*Node {
+        const current_frame = scope.frames.lastPtr() orelse unreachable;
+        const gop = try current_frame.getOrPut(gpa, name);
+        if (gop.found_existing) return error.NameDefined;
+        gop.value_ptr.* = scope.node.inputCount();
+        return scope.node.addDef(gpa, n);
+    }
+
+    pub fn lookup(scope: *Scope, name: []const u8) ?*Node {
+        return scope.updateCommon(.failing, name, null, scope.frames.items.len - 1) catch |err| switch (err) {
+            // Should never happen, since it should not allocate passed a null node
+            error.OutOfMemory => unreachable,
+            error.NameNotDefined => null,
+        };
+    }
+
+    pub const UpdateError = error{NameNotDefined} || Allocator.Error;
+
+    pub fn update(scope: *Scope, gpa: Allocator, name: []const u8, n: *Node) UpdateError!*Node {
+        return scope.updateCommon(gpa, name, n, scope.frames.items.len - 1);
+    }
+
+    fn updateCommon(scope: *Scope, gpa: Allocator, name: []const u8, opt_n: ?*Node, nestingLevel: usize) UpdateError!*Node {
+        const current_frame = scope.frames.items[nestingLevel];
+        const idx = current_frame.get(name) orelse {
+            if (nestingLevel == 0) return error.NameNotDefined;
+            return scope.updateCommon(gpa, name, opt_n, nestingLevel - 1);
+        };
+        if (opt_n) |n| {
+            // Update existing
+            const new = try scope.node.setDef(gpa, idx, n);
+            return new orelse unreachable;
+        } else {
+            // Lookup
+            const old = scope.node.input(idx) orelse unreachable;
+            return old;
+        }
+    }
+
+    pub fn ctrl(scope: *Scope) ?*Node {
+        return scope.node.input(0);
+    }
+    pub fn setCtrl(scope: *Scope, gpa: Allocator, n: ?*Node) Allocator.Error!?*Node {
+        return scope.node.setDef(gpa, 0, n);
     }
 };
 

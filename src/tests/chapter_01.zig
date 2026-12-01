@@ -55,9 +55,9 @@ test "Bad" {
 
 test "Not Bad" {
     // Not Bad 3
-    try testParse("return --12;", "return 12;", .{ .peephole = true });
+    try testParse("return --12;", "return 12;", .{});
     // Not Bad 5
-    try testParse("return -100;", "return -100;", .{ .peephole = true });
+    try testParse("return -100;", "return -100;", .{});
 }
 
 const son = @import("../root.zig");
