@@ -9,6 +9,8 @@ _addr: if (address_check) usize else void = if (address_check) 0 else {},
 
 const address_check = false;
 
+pub const Pool = std.heap.MemoryPool(Node);
+
 pub const Id = enum(u32) {
     _,
 
@@ -47,8 +49,10 @@ pub const Tag = enum {
     }
 };
 
-fn create(gpa: Allocator, specific: Specific, inputs: []const ?*Node) Allocator.Error!*Node { // NOTE: Why can the inputs be optional?
-    const n = try gpa.create(Node);
+// NOTE: Why can the inputs be optional?
+fn create(node_pool: *Pool, gpa: Allocator, specific: Specific, inputs: []const ?*Node) Allocator.Error!*Node {
+    std.debug.print("Node.create({t})\n", .{specific});
+    const n = try node_pool.create(gpa);
     n.* = .{
         .id = .getNext(),
         .inputs = try .initCapacity(gpa, inputs.len),
@@ -56,6 +60,7 @@ fn create(gpa: Allocator, specific: Specific, inputs: []const ?*Node) Allocator.
         .type = null,
         .specific = specific,
     };
+    std.debug.print("  id: {d}\n", .{n.id});
     if (address_check) n._addr = @intFromPtr(n);
 
     for (inputs) |opt_input| {
@@ -67,13 +72,29 @@ fn create(gpa: Allocator, specific: Specific, inputs: []const ?*Node) Allocator.
     return n;
 }
 
+// Destroys this node, and all nodes used by it
+pub fn destroy(n: *Node, node_pool: *Pool, gpa: Allocator) void {
+    for (n.inputs.items) |opt_node| if (opt_node) |node| {
+        if (node.delUse(n)) {
+            node.kill(node_pool, gpa);
+        }
+    };
+    n.inputs.deinit(gpa);
+
+    // for (n.outputs.items) |opt_node| if (opt_node) |node| {
+    //     node.destroy(node_pool, gpa);
+    // };
+    n.outputs.deinit(gpa);
+    node_pool.destroy(n);
+}
+
 pub fn tag(n: Node) Tag {
     return n.specific;
 }
 
 pub var disable_peephole = false;
 
-pub fn peephole(n: *Node, gpa: Allocator) Allocator.Error!*Node {
+pub fn peephole(n: *Node, node_pool: *Pool, gpa: Allocator) Allocator.Error!*Node {
     n.checkAddress();
     const @"type" = n.compute();
     n.type = @"type";
@@ -81,9 +102,9 @@ pub fn peephole(n: *Node, gpa: Allocator) Allocator.Error!*Node {
 
     if (n.specific != .constant and @"type".isConstant()) {
         // Delete this node, and just make a constant
-        try n.kill(gpa);
-        const new_constant: *Node = try .createConstant(gpa, @"type");
-        return new_constant.peephole(gpa);
+        n.kill(node_pool, gpa);
+        const new_constant: *Node = try .createConstant(node_pool, gpa, @"type");
+        return new_constant.peephole(node_pool, gpa);
     }
 
     if (n.idealize()) |new_n| return new_n;
@@ -248,16 +269,16 @@ pub fn isUnused(n: *const Node) bool {
     return n.outputCount() == 0;
 }
 
-pub fn popN(n: *Node, gpa: Allocator, count: usize) Allocator.Error!void {
+pub fn popN(n: *Node, node_pool: *Pool, gpa: Allocator, count: usize) void {
     for (0..count) |_| {
         const old_def = n.inputs.pop().?; // NOTE: Assert non-empty
         if (old_def) |od| {
-            if (od.delUse(n)) try od.kill(gpa);
+            if (od.delUse(n)) od.kill(node_pool, gpa);
         }
     }
 }
 
-pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.Error!?*Node {
+pub fn setDef(n: *Node, node_pool: *Pool, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.Error!?*Node {
     n.checkAddress();
     const old_def = n.input(idx);
     if (old_def == new_def) return n;
@@ -266,7 +287,7 @@ pub fn setDef(n: *Node, gpa: Allocator, idx: usize, new_def: ?*Node) Allocator.E
         _ = try nd.addUse(gpa, n);
     }
     if (old_def) |od| if (od.delUse(n)) {
-        try od.kill(gpa);
+        od.kill(node_pool, gpa);
     };
     n.inputs.items[idx] = new_def;
     return new_def;
@@ -295,12 +316,14 @@ pub fn delUse(n: *Node, use: ?*Node) bool {
     return n.outputs.items.len == 0;
 }
 
-pub fn kill(n: *Node, gpa: Allocator) Allocator.Error!void {
+pub fn kill(n: *Node, node_pool: *Pool, gpa: Allocator) void {
     n.checkAddress();
     assert(n.isUnused());
-    try n.popN(gpa, n.inputCount());
+    n.popN(node_pool, gpa, n.inputCount());
     n.type = null;
     assert(n.isDead());
+
+    n.destroy(node_pool, gpa);
 }
 
 pub fn isDead(n: *const Node) bool {
@@ -385,16 +408,16 @@ pub const Specific = union(Tag) {
     scope: Scope,
 };
 
-pub fn createStart(gpa: Allocator) Allocator.Error!*Node {
-    return create(gpa, .start, &.{});
+pub fn createStart(node_pool: *Pool, gpa: Allocator) Allocator.Error!*Node {
+    return create(node_pool, gpa, .start, &.{});
 }
 
-pub fn createReturn(gpa: Allocator, ctrl: *Node, expr: *Node) Allocator.Error!*Node {
-    return create(gpa, .@"return", &.{ ctrl, expr });
+pub fn createReturn(node_pool: *Pool, gpa: Allocator, ctrl: *Node, expr: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .@"return", &.{ ctrl, expr });
 }
 
-pub fn createConstant(gpa: Allocator, @"type": Type) Allocator.Error!*Node {
-    return create(gpa, .{ .constant = .{ .con = @"type" } }, &.{Parser.START});
+pub fn createConstant(node_pool: *Pool, gpa: Allocator, @"type": Type) Allocator.Error!*Node {
+    return create(node_pool, gpa, .{ .constant = .{ .con = @"type" } }, &.{Parser.START});
 }
 
 pub const Constant = struct {
@@ -410,28 +433,28 @@ pub const Constant = struct {
     }
 };
 
-pub fn createAdd(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
-    return create(gpa, .add, &.{ lhs, rhs });
+pub fn createAdd(node_pool: *Pool, gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .add, &.{ lhs, rhs });
 }
 
-pub fn createDiv(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
-    return create(gpa, .div, &.{ lhs, rhs });
+pub fn createDiv(node_pool: *Pool, gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .div, &.{ lhs, rhs });
 }
 
-pub fn createMinus(gpa: Allocator, in: *Node) Allocator.Error!*Node {
-    return create(gpa, .minus, &.{in});
+pub fn createMinus(node_pool: *Pool, gpa: Allocator, in: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .minus, &.{in});
 }
 
-pub fn createMul(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
-    return create(gpa, .mul, &.{ lhs, rhs });
+pub fn createMul(node_pool: *Pool, gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .mul, &.{ lhs, rhs });
 }
 
-pub fn createSub(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
-    return create(gpa, .sub, &.{ lhs, rhs });
+pub fn createSub(node_pool: *Pool, gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(node_pool, gpa, .sub, &.{ lhs, rhs });
 }
 
-pub fn createScope(gpa: Allocator) Allocator.Error!*Node {
-    const n = try create(gpa, .{ .scope = .{
+pub fn createScope(node_pool: *Pool, gpa: Allocator) Allocator.Error!*Node {
+    const n = try create(node_pool, gpa, .{ .scope = .{
         .node = undefined,
         .frames = .empty,
     } }, &.{});
@@ -469,9 +492,9 @@ pub const Scope = struct {
         try scope.frames.append(gpa, .empty);
     }
 
-    pub fn pop(scope: *Scope, gpa: Allocator) Allocator.Error!void {
+    pub fn pop(scope: *Scope, node_pool: *Pool, gpa: Allocator) Allocator.Error!void {
         const last_frame = scope.frames.pop() orelse unreachable;
-        try scope.node.popN(gpa, last_frame.size);
+        scope.node.popN(node_pool, gpa, last_frame.size);
     }
 
     pub const DefineError = error{NameDefined} || Allocator.Error;
@@ -485,7 +508,7 @@ pub const Scope = struct {
     }
 
     pub fn lookup(scope: *Scope, name: []const u8) ?*Node {
-        return scope.updateCommon(.failing, name, null, scope.frames.items.len - 1) catch |err| switch (err) {
+        return scope.updateCommon(null, .failing, name, null, scope.frames.items.len - 1) catch |err| switch (err) {
             // Should never happen, since it should not allocate when passed a null node
             error.OutOfMemory => unreachable,
             error.NameNotDefined => null,
@@ -494,21 +517,23 @@ pub const Scope = struct {
 
     pub const UpdateError = error{NameNotDefined} || Allocator.Error;
 
-    pub fn update(scope: *Scope, gpa: Allocator, name: []const u8, n: *Node) UpdateError!*Node {
-        return scope.updateCommon(gpa, name, n, scope.frames.items.len - 1);
+    pub fn update(scope: *Scope, node_pool: *Pool, gpa: Allocator, name: []const u8, n: *Node) UpdateError!*Node {
+        return scope.updateCommon(node_pool, gpa, name, n, scope.frames.items.len - 1);
     }
 
-    fn updateCommon(scope: *Scope, gpa: Allocator, name: []const u8, opt_n: ?*Node, nestingLevel: usize) UpdateError!*Node {
+    fn updateCommon(scope: *Scope, opt_node_pool: ?*Pool, gpa: Allocator, name: []const u8, opt_n: ?*Node, nestingLevel: usize) UpdateError!*Node {
         const current_frame = scope.frames.items[nestingLevel];
         const idx = current_frame.get(name) orelse {
             if (nestingLevel == 0) return error.NameNotDefined;
-            return scope.updateCommon(gpa, name, opt_n, nestingLevel - 1);
+            return scope.updateCommon(opt_node_pool, gpa, name, opt_n, nestingLevel - 1);
         };
         if (opt_n) |n| {
+            const node_pool = opt_node_pool orelse unreachable;
             // Update existing
-            const new = try scope.node.setDef(gpa, idx, n);
+            const new = try scope.node.setDef(node_pool, gpa, idx, n);
             return new orelse unreachable;
         } else {
+            assert(opt_node_pool == null);
             // Lookup
             const old = scope.node.input(idx) orelse unreachable;
             return old;
