@@ -1,42 +1,49 @@
 // gpa: Allocator,
 arena: Allocator,
 lexer: Lexer,
-scope: *Node.Scope,
+scope_node: *Node,
 
 // TODO: Thread-safe
-pub var START: *Node.Start = undefined;
+pub var START: *Node = undefined;
 
 // TODO: Don't have ParseError. Use error nodes
 pub const ParseError = error{Parse} || Allocator.Error;
 
 pub fn init(arena: Allocator, source: [:0]const u8) Allocator.Error!Parser {
     Node.reset();
-    START = try .create(arena);
+    START = try .createStart(arena);
     return .{
         .arena = arena,
         .lexer = .init(source),
-        .scope = try .create(arena),
+        .scope_node = try .createScope(arena),
     };
+}
+
+pub fn scope(p: *Parser) *Node.Scope {
+    const spec_scope = &p.scope_node.specific.scope;
+    assert(spec_scope.node == p.scope_node);
+    return spec_scope;
 }
 
 pub fn src(p: *Parser) []const u8 {
     return p.lexer.input;
 }
 
-pub fn parse(p: *Parser) ParseError!*Node.Return {
+pub fn parse(p: *Parser) ParseError!*Node {
     return p.parseExt(false);
 }
 
-pub fn parseExt(p: *Parser, show: bool) ParseError!*Node.Return {
-    const ret: *Node.Return = .fromNode(try p.parseBlock());
+pub fn parseExt(p: *Parser, show: bool) ParseError!*Node {
+    const ret: *Node = try p.parseBlock();
+    assert(ret.specific == .@"return");
     if (!p.lexer.isEof()) return p.errorSyntax("EOF");
     if (show) _ = p.showGraph();
     return ret;
 }
 
 fn parseBlock(p: *Parser) ParseError!*Node {
-    try p.scope.push(p.arena);
-    defer p.scope.pop(p.arena) catch {};
+    try p.scope().push(p.arena);
+    defer p.scope().pop(p.arena) catch {};
 
     var n: ?*Node = null;
     while (!p.peekChar('}') and !p.lexer.isEof()) {
@@ -62,15 +69,15 @@ fn parseStatement(p: *Parser) ParseError!?*Node {
 
 fn parseReturn(p: *Parser) ParseError!*Node {
     const expr = try p.requireNode(try p.parseExpression(), ";");
-    const ret: *Node.Return = try .create(p.arena, &START.node, expr);
-    return &ret.node;
+    const ret: *Node = try .createReturn(p.arena, START, expr);
+    return ret;
 }
 
 fn parseExpressionStatement(p: *Parser) ParseError!*Node {
     const name = try p.requireId();
     try p.require("=");
     const expr = try p.requireNode(try p.parseExpression(), ";");
-    _ = p.scope.update(p.arena, name, expr) catch |err| switch (err) {
+    _ = p.scope().update(p.arena, name, expr) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.NameNotDefined => {
             reportError("Undefined name '{s}'", .{name});
@@ -84,7 +91,7 @@ fn parseDecl(p: *Parser) ParseError!*Node {
     const name = try p.requireId();
     try p.require("=");
     const expr = try p.requireNode(try p.parseExpression(), ";");
-    _ = p.scope.define(p.arena, name, expr) catch |err| switch (err) {
+    _ = p.scope().define(p.arena, name, expr) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.NameDefined => {
             reportError("Redefining name '{s}'", .{name});
@@ -101,12 +108,12 @@ fn parseExpression(p: *Parser) ParseError!*Node {
 fn parseAddition(p: *Parser) ParseError!*Node {
     const lhs = try p.parseMultiplication();
     if (p.match("+")) {
-        const add: *Node.Add = try .create(p.arena, lhs, try p.parseAddition());
-        return add.node.peephole(p.arena);
+        const add: *Node = try .createAdd(p.arena, lhs, try p.parseAddition());
+        return add.peephole(p.arena);
     }
     if (p.match("-")) {
-        const sub: *Node.Sub = try .create(p.arena, lhs, try p.parseAddition());
-        return sub.node.peephole(p.arena);
+        const sub: *Node = try .createSub(p.arena, lhs, try p.parseAddition());
+        return sub.peephole(p.arena);
     }
     return lhs;
 }
@@ -114,20 +121,20 @@ fn parseAddition(p: *Parser) ParseError!*Node {
 fn parseMultiplication(p: *Parser) ParseError!*Node {
     const lhs = try p.parseUnary();
     if (p.match("*")) {
-        const mul: *Node.Mul = try .create(p.arena, lhs, try p.parseMultiplication());
-        return mul.node.peephole(p.arena);
+        const mul: *Node = try .createMul(p.arena, lhs, try p.parseMultiplication());
+        return mul.peephole(p.arena);
     }
     if (p.match("/")) {
-        const div: *Node.Div = try .create(p.arena, lhs, try p.parseMultiplication());
-        return div.node.peephole(p.arena);
+        const div: *Node = try .createDiv(p.arena, lhs, try p.parseMultiplication());
+        return div.peephole(p.arena);
     }
     return lhs;
 }
 
 fn parseUnary(p: *Parser) ParseError!*Node {
     if (p.match("-")) {
-        const minus: *Node.Minus = try .create(p.arena, try p.parseUnary());
-        return minus.node.peephole(p.arena);
+        const minus: *Node = try .createMinus(p.arena, try p.parseUnary());
+        return minus.peephole(p.arena);
     }
     return p.parsePrimary();
 }
@@ -139,7 +146,7 @@ fn parsePrimary(p: *Parser) ParseError!*Node {
     const name = p.lexer.matchId() orelse {
         return p.errorSyntax("an identifier or expression");
     };
-    if (p.scope.lookup(name)) |n| {
+    if (p.scope().lookup(name)) |n| {
         return n;
     } else {
         reportError("Undefined name '{s}'", .{name});
@@ -149,12 +156,12 @@ fn parsePrimary(p: *Parser) ParseError!*Node {
 
 fn parseIntegerLiteral(p: *Parser) ParseError!*Node {
     const value = try p.lexer.parseNumber();
-    const con: *Node.Constant = try .create(p.arena, value);
-    return con.node.peephole(p.arena);
+    const con: *Node = try .createConstant(p.arena, value);
+    return con.peephole(p.arena);
 }
 
 fn showGraph(p: *Parser) ?*Node {
-    std.debug.print("{f}\n", .{NodeFmt.init(p.arena, &START.node)});
+    std.debug.print("{f}\n", .{NodeFmt.init(p.arena, START)});
     return null;
 }
 

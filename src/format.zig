@@ -32,9 +32,9 @@ pub const NodeFmt = struct {
             const out = node.output(i) orelse continue;
             try writer.print("\n  {f} -> {f} {f};", .{
                 out.fmtUniqueName(), node.fmtUniqueName(),
-                if (node.tag == .start and out.tag == .constant)
+                if (node.specific == .start and out.specific == .constant)
                     EdgeStyle.constant_to_start
-                else if (node.tag.isControl())
+                else if (node.isControl())
                     EdgeStyle.control
                 else
                     EdgeStyle.data,
@@ -50,16 +50,16 @@ pub const NodeFmt = struct {
     }
 
     const NodeStyle = struct {
-        node: *Node,
+        node: *const Node,
 
-        pub fn init(node: *Node) NodeStyle {
+        pub fn init(node: *const Node) NodeStyle {
             return .{ .node = node };
         }
 
         pub fn format(style: NodeStyle, writer: *Io.Writer) Io.Writer.Error!void {
             try writer.print("[label=\"{t}({d})\" shape=box style=\"{s}\"]", .{
-                style.node.tag, style.node.id,
-                if (style.node.tag.isControl())
+                style.node.specific, style.node.id,
+                if (style.node.isControl())
                     "filled"
                 else
                     "filled,rounded",

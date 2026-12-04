@@ -1,13 +1,13 @@
-tag: Tag,
 id: Id,
 // NOTE: I'm not sure inputs needs to be dynamic (outputs does though)
 inputs: std.ArrayList(?*Node),
 outputs: std.ArrayList(?*Node),
 type: ?Type = null,
+specific: Specific,
 
 _addr: if (address_check) usize else void = if (address_check) 0 else {},
 
-const address_check = true;
+const address_check = false;
 
 pub const Id = enum(u32) {
     _,
@@ -39,35 +39,22 @@ pub const Tag = enum {
 
     scope,
 
-    pub fn isControl(tag: Tag) bool {
-        return switch (tag) {
+    pub fn isControl(t: Tag) bool {
+        return switch (t) {
             .start, .@"return" => true,
             .constant, .add, .div, .minus, .mul, .sub, .scope => false,
         };
     }
-
-    pub fn Type(comptime tag: Tag) type {
-        return switch (tag) {
-            .start => Start,
-            .@"return" => Return,
-            .constant => Constant,
-            .add => Add,
-            .div => Div,
-            .minus => Minus,
-            .mul => Mul,
-            .sub => Sub,
-            .scope => Scope,
-        };
-    }
 };
 
-pub fn init(n: *Node, gpa: Allocator, tag: Tag, inputs: []const ?*Node) Allocator.Error!void { // NOTE: Why can the inputs be optional?
+fn create(gpa: Allocator, specific: Specific, inputs: []const ?*Node) Allocator.Error!*Node { // NOTE: Why can the inputs be optional?
+    const n = try gpa.create(Node);
     n.* = .{
-        .tag = tag,
         .id = .getNext(),
         .inputs = try .initCapacity(gpa, inputs.len),
         .outputs = .empty,
         .type = null,
+        .specific = specific,
     };
     if (address_check) n._addr = @intFromPtr(n);
 
@@ -77,6 +64,11 @@ pub fn init(n: *Node, gpa: Allocator, tag: Tag, inputs: []const ?*Node) Allocato
             _ = try in.addUse(gpa, n);
         }
     }
+    return n;
+}
+
+pub fn tag(n: Node) Tag {
+    return n.specific;
 }
 
 pub var disable_peephole = false;
@@ -87,11 +79,11 @@ pub fn peephole(n: *Node, gpa: Allocator) Allocator.Error!*Node {
     n.type = @"type";
     if (disable_peephole) return n;
 
-    if (n.tag != .constant and @"type".isConstant()) {
+    if (n.specific != .constant and @"type".isConstant()) {
         // Delete this node, and just make a constant
         try n.kill(gpa);
-        const new_constant: *Constant = try .create(gpa, @"type");
-        return new_constant.node.peephole(gpa);
+        const new_constant: *Node = try .createConstant(gpa, @"type");
+        return new_constant.peephole(gpa);
     }
 
     if (n.idealize()) |new_n| return new_n;
@@ -127,23 +119,109 @@ fn findInner(n: *Node, visited: *IdSet, gpa: Allocator, nid: Id) Allocator.Error
 
 pub fn compute(n: *Node) Type {
     n.checkAddress();
-    switch (n.tag) {
-        inline else => |t| {
-            const n_special: *t.Type() = .fromNode(n);
-            const result = n_special.compute();
-            return result;
+    switch (n.specific) {
+        .start, .@"return" => return .bot,
+        .add => {
+            const int0 = switch (n.input(0).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+            const int1 = switch (n.input(1).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+
+            if (int0.isConstant() and int1.isConstant()) {
+                return .integerConstant(int0.con + int1.con);
+            } else {
+                return .bot;
+            }
+        },
+        .div => {
+            const int0 = switch (n.input(0).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+            const int1 = switch (n.input(1).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+
+            if (int0.isConstant() and int1.isConstant()) {
+                if (int1.con == 0) {
+                    // NOTE: I guess division by zero is defined as zero
+                    return .{ .int = .zero };
+                } else {
+                    return .integerConstant(@divTrunc(int0.con, int1.con));
+                }
+            } else {
+                return .bot;
+            }
+        },
+        .minus => {
+            const int0 = switch (n.input(0).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+
+            if (int0.isConstant()) {
+                return .integerConstant(-int0.con);
+            } else {
+                return .{ .int = int0 };
+            }
+        },
+        .mul => {
+            const int0 = switch (n.input(0).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+            const int1 = switch (n.input(1).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+
+            if (int0.isConstant() and int1.isConstant()) {
+                return .integerConstant(int0.con * int1.con);
+            } else {
+                return .bot;
+            }
+        },
+        .sub => {
+            const int0 = switch (n.input(0).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+            const int1 = switch (n.input(1).?.type.?) {
+                .int => |i| i,
+                else => return .bot,
+            };
+
+            if (int0.isConstant() and int1.isConstant()) {
+                return .integerConstant(int0.con - int1.con);
+            } else {
+                return .bot;
+            }
+        },
+        inline else => |*spec, t| {
+            comptime if (@TypeOf(spec.*) == void) @compileError("unhandled void case: Specific." ++ @tagName(t));
+            return spec.compute();
         },
     }
 }
 
 pub fn idealize(n: *Node) ?*Node {
     n.checkAddress();
-    switch (n.tag) {
-        inline else => |t| {
-            // TODO: Maybe have a default `null` if T doesn't implement `idealize`?
-            const n_special: *t.Type() = .fromNode(n);
-            return n_special.idealize();
-        },
+    switch (n.specific) {
+        .start => return null,
+        .@"return" => return null,
+        .constant => return null,
+        // TODO(tutorial): add of 0, and many other peepholes added in Chaper04
+        .add => return null,
+        .div => return null,
+        .minus => return null,
+        .mul => return null,
+        .sub => return null,
+        .scope => return null,
     }
 }
 
@@ -220,10 +298,6 @@ pub fn delUse(n: *Node, use: ?*Node) bool {
 pub fn kill(n: *Node, gpa: Allocator) Allocator.Error!void {
     n.checkAddress();
     assert(n.isUnused());
-    // for (0..n.inputCount()) |i| {
-    //     _ = try n.setDef(gpa, i, null);
-    // }
-    // n.inputs.clearAndFree(gpa);
     try n.popN(gpa, n.inputCount());
     n.type = null;
     assert(n.isDead());
@@ -232,6 +306,10 @@ pub fn kill(n: *Node, gpa: Allocator) Allocator.Error!void {
 pub fn isDead(n: *const Node) bool {
     n.checkAddress();
     return n.isUnused() and n.inputCount() == 0 and n.type == null;
+}
+
+pub fn isControl(n: *const Node) bool {
+    return Tag.isControl(n.specific);
 }
 
 // ===== Formatting ===== //
@@ -253,17 +331,31 @@ fn print0(
         try writer.print("{f}:DEAD", .{n.fmtUniqueName()});
     }
 
-    switch (n.tag) {
-        inline else => |t| {
-            const T = t.Type();
-            if (!@hasDecl(T, "print1")) {
-                try writer.print("<TODO: {s}.print1>", .{@typeName(T)});
+    switch (n.specific) {
+        .@"return" => try writer.print("return {f};", .{n.input(1).?}),
+        .add => try writer.print("({f} + {f})", .{
+            n.input(0).?, n.input(1).?,
+        }),
+        .div => try writer.print("({f} / {f})", .{
+            n.input(0).?, n.input(1).?,
+        }),
+        .minus => try writer.print("(-{f})", .{
+            n.input(0).?,
+        }),
+        .mul => try writer.print("({f} * {f})", .{
+            n.input(0).?, n.input(1).?,
+        }),
+        .sub => try writer.print("({f} - {f})", .{
+            n.input(0).?, n.input(1).?,
+        }),
+        inline else => |spec, t| {
+            if (@TypeOf(spec) == void) {
+                try writer.print("<TODO print1(Specific.{t})>", .{t});
                 return;
             }
-            // NOTE: Casted to non-const back to const
-            const n_special: *const T = .fromNode(@constCast(n));
-            return n_special.print1(writer);
+            return spec.print1(n, writer);
         },
+        .scope => unreachable,
     }
 }
 
@@ -275,375 +367,85 @@ pub fn fmtUniqueName(n: *const Node) std.fmt.Alt(*const Node, fmtUniqueNameImpl)
 fn fmtUniqueNameImpl(n: *const Node, writer: *Io.Writer) Io.Writer.Error!void {
     n.checkAddress();
     try writer.print("{t}{d}", .{
-        n.tag, n.id,
+        n.specific, n.id,
     });
 }
 
 // ===== Nodes ===== //
 
-pub const Start = struct {
-    node: Node,
-
-    // TODO(tutorial): Arguments
-    pub fn create(arena: Allocator) Allocator.Error!*Start {
-        var s = try arena.create(Start);
-        s.* = .{
-            .node = undefined,
-        };
-        try s.node.init(arena, .start, &.{});
-        return s;
-    }
-
-    pub fn fromNode(n: *Node) *Start {
-        assert(n.tag == .start);
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(_: *Start) Type {
-        return .bot;
-    }
-
-    pub fn idealize(_: *Start) ?*Node {
-        return null;
-    }
+pub const Specific = union(Tag) {
+    start: void,
+    @"return": void,
+    constant: Constant,
+    add: void,
+    div: void,
+    minus: void,
+    mul: void,
+    sub: void,
+    scope: Scope,
 };
 
-pub const Return = struct {
-    node: Node,
-    // NOTE: Can they be non-optional?
-    ctrl: ?*Node,
-    expr: ?*Node,
+pub fn createStart(gpa: Allocator) Allocator.Error!*Node {
+    return create(gpa, .start, &.{});
+}
 
-    pub fn create(arena: Allocator, ctrl: *Node, expr: *Node) Allocator.Error!*Return {
-        var r = try arena.create(Return);
-        r.* = .{
-            .node = undefined,
-            .ctrl = ctrl,
-            .expr = expr,
-        };
-        try r.node.init(arena, .@"return", &.{ ctrl, expr });
-        return r;
-    }
+pub fn createReturn(gpa: Allocator, ctrl: *Node, expr: *Node) Allocator.Error!*Node {
+    return create(gpa, .@"return", &.{ ctrl, expr });
+}
 
-    pub fn fromNode(n: *Node) *Return {
-        assert(n.tag == .@"return");
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(_: *Return) Type {
-        return .bot;
-    }
-
-    pub fn idealize(_: *Return) ?*Node {
-        return null;
-    }
-
-    pub fn format(
-        r: *const Return,
-        writer: *Io.Writer,
-    ) Io.Writer.Error!void {
-        try r.node.print0(writer);
-    }
-
-    pub fn print1(r: *const Return, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("return {f};", .{r.expr.?});
-    }
-};
+pub fn createConstant(gpa: Allocator, @"type": Type) Allocator.Error!*Node {
+    return create(gpa, .{ .constant = .{ .con = @"type" } }, &.{Parser.START});
+}
 
 pub const Constant = struct {
-    node: Node,
     con: Type,
-
-    pub fn create(arena: Allocator, @"type": Type) Allocator.Error!*Constant {
-        var c = try arena.create(Constant);
-        c.* = .{
-            .node = undefined,
-            .con = @"type",
-        };
-        try c.node.init(arena, .constant, &.{&Parser.START.node});
-        return c;
-    }
-
-    pub fn fromNode(n: *Node) *Constant {
-        assert(n.tag == .constant);
-        return @fieldParentPtr("node", n);
-    }
 
     pub fn compute(c: *Constant) Type {
         return c.con;
     }
 
-    pub fn idealize(_: *Constant) ?*Node {
-        return null;
-    }
-
-    pub fn format(
-        c: *const Constant,
-        writer: *Io.Writer,
-    ) Io.Writer.Error!void {
-        try c.node.print0(writer);
-    }
-
-    pub fn print1(c: *const Constant, writer: *Io.Writer) Io.Writer.Error!void {
+    pub fn print1(c: *const Constant, n: *const Node, writer: *Io.Writer) Io.Writer.Error!void {
+        _ = n;
         try writer.print("{f}", .{c.con});
     }
 };
 
-pub const Add = struct {
-    node: Node,
+pub fn createAdd(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(gpa, .add, &.{ lhs, rhs });
+}
 
-    pub fn create(arena: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Add {
-        var a = try arena.create(Add);
-        a.* = .{
-            .node = undefined,
-        };
-        try a.node.init(arena, .add, &.{ lhs, rhs });
-        return a;
-    }
+pub fn createDiv(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(gpa, .div, &.{ lhs, rhs });
+}
 
-    pub fn fromNode(n: *Node) *Add {
-        assert(n.tag == .add);
-        return @fieldParentPtr("node", n);
-    }
+pub fn createMinus(gpa: Allocator, in: *Node) Allocator.Error!*Node {
+    return create(gpa, .minus, &.{in});
+}
 
-    pub fn compute(a: *Add) Type {
-        const int0 = switch (a.node.input(0).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-        const int1 = switch (a.node.input(1).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
+pub fn createMul(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(gpa, .mul, &.{ lhs, rhs });
+}
 
-        if (int0.isConstant() and int1.isConstant()) {
-            return .integerConstant(int0.con + int1.con);
-        } else {
-            return .bot;
-        }
-    }
+pub fn createSub(gpa: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Node {
+    return create(gpa, .sub, &.{ lhs, rhs });
+}
 
-    pub fn idealize(_: *Add) ?*Node {
-        // TODO(tutorial): add of 0, and many other peepholes added in Chaper04
-        return null;
-    }
-
-    pub fn format(a: *const Add, writer: *Io.Writer) Io.Writer.Error!void {
-        try a.node.print0(writer);
-    }
-
-    pub fn print1(a: *const Add, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("({f} + {f})", .{
-            a.node.input(0).?, a.node.input(1).?,
-        });
-    }
-};
-
-pub const Div = struct {
-    node: Node,
-
-    pub fn create(arena: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Div {
-        var d = try arena.create(Div);
-        d.* = .{
-            .node = undefined,
-        };
-        try d.node.init(arena, .div, &.{ lhs, rhs });
-        return d;
-    }
-
-    pub fn fromNode(n: *Node) *Div {
-        assert(n.tag == .div);
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(a: *Div) Type {
-        const int0 = switch (a.node.input(0).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-        const int1 = switch (a.node.input(1).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-
-        if (int0.isConstant() and int1.isConstant()) {
-            if (int1.con == 0) {
-                // NOTE: I guess division by zero is defined as zero
-                return .{ .int = .zero };
-            } else {
-                return .integerConstant(@divTrunc(int0.con, int1.con));
-            }
-        } else {
-            return .bot;
-        }
-    }
-
-    pub fn idealize(_: *Div) ?*Node {
-        return null;
-    }
-
-    pub fn format(a: *const Div, writer: *Io.Writer) Io.Writer.Error!void {
-        try a.node.print0(writer);
-    }
-
-    pub fn print1(a: *const Div, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("({f} / {f})", .{
-            a.node.input(0).?, a.node.input(1).?,
-        });
-    }
-};
-
-pub const Minus = struct {
-    node: Node,
-
-    pub fn create(arena: Allocator, in: *Node) Allocator.Error!*Minus {
-        var m = try arena.create(Minus);
-        m.* = .{
-            .node = undefined,
-        };
-        try m.node.init(arena, .minus, &.{in});
-        return m;
-    }
-
-    pub fn fromNode(n: *Node) *Minus {
-        assert(n.tag == .minus);
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(a: *Minus) Type {
-        const int0 = switch (a.node.input(0).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-
-        if (int0.isConstant()) {
-            return .integerConstant(-int0.con);
-        } else {
-            return .{ .int = int0 };
-        }
-    }
-
-    pub fn idealize(_: *Minus) ?*Node {
-        return null;
-    }
-
-    pub fn print1(m: *const Minus, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("(-{f})", .{m.node.input(0).?});
-    }
-};
-
-pub const Mul = struct {
-    node: Node,
-
-    pub fn create(arena: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Mul {
-        var m = try arena.create(Mul);
-        m.* = .{
-            .node = undefined,
-        };
-        try m.node.init(arena, .mul, &.{ lhs, rhs });
-        return m;
-    }
-
-    pub fn fromNode(n: *Node) *Mul {
-        assert(n.tag == .mul);
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(a: *Mul) Type {
-        const int0 = switch (a.node.input(0).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-        const int1 = switch (a.node.input(1).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-
-        if (int0.isConstant() and int1.isConstant()) {
-            return .integerConstant(int0.con * int1.con);
-        } else {
-            return .bot;
-        }
-    }
-
-    pub fn idealize(_: *Mul) ?*Node {
-        return null;
-    }
-
-    pub fn print1(m: *const Mul, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("({f} * {f})", .{
-            m.node.input(0).?, m.node.input(1).?,
-        });
-    }
-};
-
-pub const Sub = struct {
-    node: Node,
-
-    pub fn create(arena: Allocator, lhs: *Node, rhs: *Node) Allocator.Error!*Sub {
-        var s = try arena.create(Sub);
-        s.* = .{
-            .node = undefined,
-        };
-        try s.node.init(arena, .sub, &.{ lhs, rhs });
-        return s;
-    }
-
-    pub fn fromNode(n: *Node) *Sub {
-        assert(n.tag == .sub);
-        return @fieldParentPtr("node", n);
-    }
-
-    pub fn compute(a: *Sub) Type {
-        const int0 = switch (a.node.input(0).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-        const int1 = switch (a.node.input(1).?.type.?) {
-            .int => |i| i,
-            else => return .bot,
-        };
-
-        if (int0.isConstant() and int1.isConstant()) {
-            return .integerConstant(int0.con - int1.con);
-        } else {
-            return .bot;
-        }
-    }
-
-    pub fn idealize(_: *Sub) ?*Node {
-        return null;
-    }
-
-    pub fn print1(m: *const Sub, writer: *Io.Writer) Io.Writer.Error!void {
-        try writer.print("({f} - {f})", .{
-            m.node.input(0).?, m.node.input(1).?,
-        });
-    }
-};
+pub fn createScope(gpa: Allocator) Allocator.Error!*Node {
+    const n = try create(gpa, .{ .scope = .{
+        .node = undefined,
+        .frames = .empty,
+    } }, &.{});
+    n.type = .bot;
+    n.specific.scope.node = n;
+    return n;
+}
 
 pub const Scope = struct {
-    node: Node,
+    node: *Node,
     // _scopes
     frames: std.ArrayList(Frame),
 
     pub const Frame = std.StringHashMapUnmanaged(usize);
-
-    pub fn create(arena: Allocator) Allocator.Error!*Scope {
-        var s = try arena.create(Scope);
-        s.* = .{
-            .node = undefined,
-            .frames = .empty,
-        };
-        try s.node.init(arena, .scope, &.{});
-        s.node.type = .bot;
-        return s;
-    }
-
-    pub fn fromNode(n: *Node) *Scope {
-        assert(n.tag == .scope);
-        return @fieldParentPtr("node", n);
-    }
 
     pub fn reverseNames(scope: *Scope, gpa: Allocator) Allocator.Error![]const []const u8 {
         const names = try gpa.alloc([]const u8, scope.node.inputCount());
@@ -661,10 +463,6 @@ pub const Scope = struct {
 
     pub fn compute(_: *Scope) Type {
         return .bot;
-    }
-
-    pub fn idealize(_: *Scope) ?*Node {
-        return null;
     }
 
     pub fn push(scope: *Scope, gpa: Allocator) Allocator.Error!void {
@@ -688,7 +486,7 @@ pub const Scope = struct {
 
     pub fn lookup(scope: *Scope, name: []const u8) ?*Node {
         return scope.updateCommon(.failing, name, null, scope.frames.items.len - 1) catch |err| switch (err) {
-            // Should never happen, since it should not allocate passed a null node
+            // Should never happen, since it should not allocate when passed a null node
             error.OutOfMemory => unreachable,
             error.NameNotDefined => null,
         };
@@ -725,6 +523,7 @@ pub const Scope = struct {
     }
 };
 
+// TODO: I don't think this is needed anymore
 fn checkAddress(n: *const Node) void {
     if (!address_check) return;
     assert(@intFromPtr(n) == n._addr);

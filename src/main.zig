@@ -16,12 +16,12 @@ pub fn main(init: std.process.Init) !void {
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const output = &stdout_writer.interface;
 
-    var parser: Parser = try .init(arena, "int a = 2; return a;");
+    var parser: Parser = try .init(arena, "return 1+2*3+-5/1+20;");
     Node.disable_peephole = true;
     defer Node.disable_peephole = false;
     const ret = try parser.parse();
 
-    std.debug.print("{f}\n", .{&ret.node});
-    try output.print("{f}\n", .{NodeFmt.init(gpa, &Parser.START.node)});
+    std.debug.print("{f}\n", .{ret});
+    try output.print("{f}\n", .{NodeFmt.init(gpa, Parser.START)});
     try output.flush();
 }

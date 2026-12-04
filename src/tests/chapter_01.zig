@@ -3,18 +3,22 @@ test "Simple Program" {
     defer arena.deinit();
 
     var parser: Parser = try .init(arena.allocator(), "return 1;");
-    const ret: *Node.Return = try parser.parse();
+    const ret = try parser.parse();
     const start = Parser.START;
 
-    try expectEqualNodes(&start.node, ret.ctrl.?);
-    const expr = ret.expr.?;
-    switch (expr.tag) {
-        .constant => {
-            const con: *Node.Constant = .fromNode(expr);
-            try expectEqualNodes(&start.node, con.node.input(0).?);
+    try expectEqualNodes(start, ret.input(0).?);
+    const expr = ret.input(1).?;
+    switch (expr.specific) {
+        .constant => |con| {
+            // const con: *Node.Constant = .fromNode(expr);
+            try expectEqualNodes(start, expr.input(0).?);
             try std.testing.expectEqual(
                 Type.integerConstant(1),
-                con.node.type,
+                expr.type,
+            );
+            try std.testing.expectEqual(
+                Type.integerConstant(1),
+                con.con,
             );
         },
         else => return error.TestFailed,
@@ -29,14 +33,27 @@ test "Zero" {
     _ = try parser.parse();
 
     const start = Parser.START;
-    for (start.node.outputs.items) |opt_use| if (opt_use) |use| {
-        if (use.tag == .constant) {
-            const con: *Node.Constant = .fromNode(use);
-            try std.testing.expectEqual(
-                Type.integerConstant(0),
-                con.node.type,
-            );
+    for (start.outputs.items) |opt_use| if (opt_use) |use| {
+        switch (use.specific) {
+            .constant => |con| {
+                try std.testing.expectEqual(
+                    Type.integerConstant(0),
+                    use.type,
+                );
+                try std.testing.expectEqual(
+                    Type.integerConstant(0),
+                    con.con,
+                );
+            },
+            else => {},
         }
+        // if (use.specific == .constant) {
+        //     const con: *Node.Constant = .fromNode(use);
+        //     try std.testing.expectEqual(
+        //         Type.integerConstant(0),
+        //         con.node.type,
+        //     );
+        // }
     };
 }
 
